@@ -4,6 +4,7 @@
 #include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "esp_wifi.h"
 #include "ningning_secrets.h"
 #include "nvs_flash.h"
 #include <cstdio>
@@ -129,6 +130,9 @@ extern "C" void app_main() {
   ESP_ERROR_CHECK(live_esp32_init(&config));
   board::view_init();
   board::wifi_init();
+  // Prefer 20 MHz on the crowded 2.4 GHz band instead of the 40 MHz (40D)
+  // association; measured slightly fewer playback underruns on a busy AP.
+  esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);
   live_esp32_preconnect(true);
   // The board's USB-C port is a CH343 USB-UART bridge on UART0, so command
   // lines arrive on the same UART as the log console.
