@@ -44,15 +44,29 @@ toggles a voice session; the touchscreen Start/Stop button works too.
 | --- | --- |
 | `live start`, `live stop` | Start or stop a real Live voice session |
 | `live mute`, `live unmute` | Control microphone transmission |
+| `live ask <text>` | Send a typed user turn and request a reply (audio receive test) |
 | `live status` | Session, audio, packet, and Wi-Fi counters |
 | `live timing` | Startup stage timing |
-| `live diagnostics` | Heap, task, and transport diagnostics |
+| `live diagnostics` | Heap counters (total/internal/DMA/PSRAM) and queued audio |
 | `live audio-test` | Opus speaker test, measured by the microphones |
 | `live jitter-test` | Deterministic local playout test |
 | `live burst-test` | Local arrival stalls/bursts; no API session |
 | `live peer-test` | Transport create/destroy cycles |
 | `live wifi-next` | Try another saved Wi-Fi profile after the call |
 | `live screenshot` | Capture the current screen while idle |
+
+Audio transport notes:
+
+- Microphone PCM is uploaded in 100 ms batches (five 20 ms frames per
+  `input_audio_buffer.append` message) to cut WebSocket lock contention.
+- `esp_websocket_client` keeps its default single lock. The
+  `ESP_WS_CLIENT_SEPARATE_TX_LOCK` option lets two tasks touch the same
+  mbedtls connection concurrently, which is not thread-safe and caused
+  `esp-aes: Failed to allocate memory` disconnects in testing.
+- Playback prefills 480 ms of decoded audio (or 1.5 s at most) before the
+  first I2S write. The status `rebuffer` counter reports underruns while a
+  response is in flight; with a slow Wi-Fi link the 24 kHz PCM16 stream
+  (48 KB/s) can underrun no matter how large the reserve is.
 
 Acoustic echo cancellation is not implemented. Speaker audio will be picked
 up by the microphones unless volume is low or the device is acoustically

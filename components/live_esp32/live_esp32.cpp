@@ -35,6 +35,7 @@
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_websocket_client.h"
 #include "freertos/FreeRTOS.h"
@@ -84,6 +85,9 @@ struct Controller {
   std::atomic<bool> responding{false};
   std::atomic<uint32_t> play_generation{0};
   std::atomic<bool> playout_enabled{true};
+  // Samples waiting in play_queue (not counting the chunk being written to
+  // I2S). Used for real prefill instead of a fixed sleep.
+  std::atomic<int32_t> queued_samples{0};
   bool network_available = true;
   bool preconnect_enabled = false;
   int64_t session_start_us = 0;
@@ -149,13 +153,24 @@ bool ws_send_json(cJSON *root) {
     free(text);
     return false;
   }
-  int sent = esp_websocket_client_send_text(c.ws, text, strlen(text),
-                                            pdMS_TO_TICKS(2000));
+  const size_t len = strlen(text);
+  const int64_t send_begin = esp_timer_get_time();
+  int sent =
+      esp_websocket_client_send_text(c.ws, text, len, pdMS_TO_TICKS(2000));
+  const int64_t send_us = esp_timer_get_time() - send_begin;
   free(text);
   if (sent < 0) {
     xSemaphoreTake(c.mutex, portMAX_DELAY);
     ++c.status.send_errors;
     xSemaphoreGive(c.mutex);
+    ESP_LOGW(TAG,
+             "ws send failed after %lld ms (len=%u): internal=%u dma=%u "
+             "dma_largest=%u",
+             static_cast<long long>(send_us / 1000), static_cast<unsigned>(len),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+             static_cast<unsigned>(
+                 heap_caps_get_largest_free_block(MALLOC_CAP_DMA)));
     return false;
   }
   return true;
@@ -212,6 +227,7 @@ void flush_playout() {
   PlayChunk chunk{};
   while (xQueueReceive(c.play_queue, &chunk, 0) == pdTRUE)
     free(chunk.pcm);
+  c.queued_samples.store(0);
 }
 void barge_in() {
   auto &c = ctl();
@@ -251,12 +267,19 @@ void queue_playback(const uint8_t *bytes, size_t len) {
       xSemaphoreGive(c.mutex);
       return;
     }
+    c.queued_samples.fetch_add(static_cast<int32_t>(n));
     offset += n;
   }
   xSemaphoreTake(c.mutex, portMAX_DELAY);
   ++c.status.received_packets;
   xSemaphoreGive(c.mutex);
   mark_startup(LIVE_STARTUP_FIRST_AUDIO_RX);
+}
+void drop_queued(int32_t samples) {
+  auto &c = ctl();
+  int32_t before = c.queued_samples.fetch_sub(samples);
+  if (before < samples)
+    c.queued_samples.store(0);
 }
 void handle_usage(cJSON *response) {
   auto &c = ctl();
@@ -422,8 +445,18 @@ void ws_event_handler(void *, esp_event_base_t, int32_t event_id,
 }
 void mic_task(void *) {
   auto &c = ctl();
+  // 20 ms frames are batched into one 100 ms upload message. Sending every
+  // 20 ms made the websocket client's single lock contend with large audio
+  // frames coming down, which stalled reception; fewer, larger messages
+  // cut the number of lock acquisitions by 5x while keeping mbedtls
+  // single-threaded (the separate-TX-lock option allows concurrent TLS
+  // read/write on the same mbedtls context, which is not thread-safe).
+  constexpr size_t kBatchFrames = 5;
+  const size_t batch_samples = kMicFrame16k * kBatchFrames;
   std::vector<int16_t> frame24(kMicFrame24k);
   std::vector<int16_t> frame16(kMicFrame16k);
+  std::vector<int16_t> batch;
+  batch.reserve(batch_samples);
   while (c.running.load()) {
     if (c.cfg->read(c.cfg->context, frame24.data(), frame24.size()) !=
         ESP_OK) {
@@ -436,13 +469,19 @@ void mic_task(void *) {
     xSemaphoreTake(c.mutex, portMAX_DELAY);
     c.status.mic_peak = static_cast<uint32_t>(peak);
     xSemaphoreGive(c.mutex);
-    if (!c.session_ready.load() || c.muted.load())
+    if (!c.session_ready.load() || c.muted.load()) {
+      batch.clear();
       continue;
+    }
     ningning::downsample_24k_to_16k(frame24.data(), frame24.size(),
                                     frame16.data());
+    batch.insert(batch.end(), frame16.begin(), frame16.end());
+    if (batch.size() < batch_samples)
+      continue;
     std::string encoded = b64_encode(
-        reinterpret_cast<const uint8_t *>(frame16.data()),
-        frame16.size() * sizeof(int16_t));
+        reinterpret_cast<const uint8_t *>(batch.data()),
+        batch.size() * sizeof(int16_t));
+    batch.clear();
     if (encoded.empty())
       continue;
     cJSON *root = cJSON_CreateObject();
@@ -452,6 +491,12 @@ void mic_task(void *) {
       xSemaphoreTake(c.mutex, portMAX_DELAY);
       ++c.status.sent_packets;
       xSemaphoreGive(c.mutex);
+    } else {
+      // The message was lost (e.g. transient lock timeout). Count it so a
+      // test can tell drops from healthy uploads.
+      xSemaphoreTake(c.mutex, portMAX_DELAY);
+      ++c.status.dropped_packets;
+      xSemaphoreGive(c.mutex);
     }
   }
   c.mic_task = nullptr;
@@ -460,23 +505,43 @@ void mic_task(void *) {
 void play_task(void *) {
   auto &c = ctl();
   uint32_t reserve_ms = c.cfg->playout_buffer_ms ? c.cfg->playout_buffer_ms
-                                                 : 120;
+                                                 : 480;
+  const int32_t reserve_samples = static_cast<int32_t>(reserve_ms * 24);
   bool primed = false;
+  bool underrun_logged = false;
   while (c.running.load()) {
     PlayChunk chunk{};
     if (xQueueReceive(c.play_queue, &chunk, pdMS_TO_TICKS(100)) != pdTRUE) {
+      if (primed && c.responding.load()) {
+        xSemaphoreTake(c.mutex, portMAX_DELAY);
+        ++c.status.playout_rebuffers;
+        xSemaphoreGive(c.mutex);
+        if (!underrun_logged) {
+          underrun_logged = true;
+          ESP_LOGW(TAG, "playout ran dry mid-response");
+        }
+      }
       primed = false;
       continue;
     }
+    drop_queued(static_cast<int32_t>(chunk.samples));
     if (chunk.generation != c.play_generation.load()) {
       free(chunk.pcm);
       continue;
     }
     if (!primed && c.playout_enabled.load()) {
-      // Simple priming reserve: wait briefly for more audio to arrive
-      // before starting playback, trading latency for burst tolerance.
-      vTaskDelay(pdMS_TO_TICKS(std::min<uint32_t>(reserve_ms, 300)));
+      // True prefill: wait until reserve_ms of audio is actually queued (or
+      // 1.5 s passes) before starting I2S playback, so bursts are absorbed
+      // instead of played out chunk-by-chunk with underruns.
+      const uint32_t waited_from = now_ms();
+      while (c.running.load() &&
+             c.queued_samples.load() + static_cast<int32_t>(chunk.samples) <
+                 reserve_samples &&
+             now_ms() - waited_from < 1500) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+      }
       primed = true;
+      underrun_logged = false;
     }
     mark_startup(LIVE_STARTUP_FIRST_PLAYBACK);
     int64_t begin = esp_timer_get_time();
@@ -683,6 +748,27 @@ esp_err_t live_esp32_photo_test(void) { return ESP_ERR_NOT_SUPPORTED; }
 void live_esp32_playout_buffer(bool enabled) {
   ctl().playout_enabled = enabled;
 }
+esp_err_t live_esp32_ask(const char *text) {
+  auto &c = ctl();
+  if (!text || !*text || !c.ws ||
+      !esp_websocket_client_is_connected(c.ws))
+    return ESP_ERR_INVALID_STATE;
+  cJSON *root = cJSON_CreateObject();
+  cJSON_AddStringToObject(root, "type", "conversation.item.create");
+  cJSON *item = cJSON_AddObjectToObject(root, "item");
+  cJSON_AddStringToObject(item, "type", "message");
+  cJSON_AddStringToObject(item, "role", "user");
+  cJSON *content = cJSON_AddArrayToObject(item, "content");
+  cJSON *part = cJSON_CreateObject();
+  cJSON_AddStringToObject(part, "type", "input_text");
+  cJSON_AddStringToObject(part, "text", text);
+  cJSON_AddItemToArray(content, part);
+  if (!ws_send_json(root))
+    return ESP_FAIL;
+  cJSON *create = cJSON_CreateObject();
+  cJSON_AddStringToObject(create, "type", "response.create");
+  return ws_send_json(create) ? ESP_OK : ESP_FAIL;
+}
 void live_esp32_stop(void) {
   if (ctl().running.load() || ctl().ws)
     stop_session();
@@ -731,7 +817,18 @@ void live_esp32_log_startup(void) {
            status.received_packets, status.played_samples);
 }
 void live_esp32_log_diagnostics(void) {
-  ESP_LOGI(TAG, "free heap=%u", static_cast<unsigned>(esp_get_free_heap_size()));
+  ESP_LOGI(TAG,
+           "free heap=%u internal=%u dma=%u dma_largest=%u psram=%u "
+           "min_internal=%u queued=%d",
+           static_cast<unsigned>(esp_get_free_heap_size()),
+           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+           static_cast<unsigned>(
+               heap_caps_get_largest_free_block(MALLOC_CAP_DMA)),
+           static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+           static_cast<unsigned>(
+               heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL)),
+           static_cast<int>(ctl().queued_samples.load()));
 }
 
 } // extern "C"

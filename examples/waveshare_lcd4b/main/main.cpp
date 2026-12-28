@@ -23,6 +23,8 @@ void command(const char *line) {
     live_esp32_mute(true);
   else if (!strcmp(line, "live unmute"))
     live_esp32_mute(false);
+  else if (!strncmp(line, "live ask ", 9))
+    result = live_esp32_ask(line + 9);
   else if (!strcmp(line, "live audio-test"))
     result = live_esp32_audio_test();
   else if (!strcmp(line, "live jitter-test"))

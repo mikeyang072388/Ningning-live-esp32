@@ -180,6 +180,10 @@ esp_err_t live_esp32_peer_test(void);
 esp_err_t live_esp32_photo_test(void);
 void live_esp32_stop(void);
 void live_esp32_mute(bool muted);
+/* Test helper: submit a typed user turn and ask for a response (audio per
+ * session modalities). Lets the audio receive/playback path be exercised
+ * without acoustic input. Returns ESP_ERR_INVALID_STATE when not connected. */
+esp_err_t live_esp32_ask(const char *text);
 /* Opt-in idle preparation. By default this only warms TLS. With
  * instant_connect, sends an authenticated connection offer including session
  * configuration, without activating ICE. Disable when leaving the voice UI.
