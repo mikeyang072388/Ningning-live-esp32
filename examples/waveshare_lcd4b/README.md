@@ -54,19 +54,31 @@ toggles a voice session; the touchscreen Start/Stop button works too.
 | `live peer-test` | Transport create/destroy cycles |
 | `live wifi-next` | Try another saved Wi-Fi profile after the call |
 | `live screenshot` | Capture the current screen while idle |
+| `live tone` | Play a local 5 s 523 Hz tone without network or microphone |
+| `live tone-loop` | Play the tone while recording it with the onboard mics |
+| `live http <url>` | Stream an HTTP URL and log receive throughput/stalls |
 
 Audio transport notes:
 
+- The session requests `output_audio_format: "opus"` (Ogg Opus, measured
+  ~15 kbps / 1.9 KB/s) and decodes it with `espressif/esp_audio_codec`.
+  Raw PCM16 would need 48 KB/s; this board's 2.4 GHz link only sustained
+  about 40–50 KB/s with multi-hundred-millisecond to multi-second stalls.
+- Playback prefills `playout_buffer_ms` (set to 1.5 s in this example, with
+  a 3 s maximum wait) of decoded audio before the first I2S write, so the
+  periodic receive stalls do not starve the speaker.
 - Microphone PCM is uploaded in 100 ms batches (five 20 ms frames per
   `input_audio_buffer.append` message) to cut WebSocket lock contention.
 - `esp_websocket_client` keeps its default single lock. The
   `ESP_WS_CLIENT_SEPARATE_TX_LOCK` option lets two tasks touch the same
   mbedtls connection concurrently, which is not thread-safe and caused
   `esp-aes: Failed to allocate memory` disconnects in testing.
-- Playback prefills 480 ms of decoded audio (or 1.5 s at most) before the
-  first I2S write. The status `rebuffer` counter reports underruns while a
-  response is in flight; with a slow Wi-Fi link the 24 kHz PCM16 stream
-  (48 KB/s) can underrun no matter how large the reserve is.
+- Forcing 802.11b/g-only did not fix the stalls on this AP (it made the
+  association `phy: bg` and playback underran more), so the example keeps
+  802.11bgn with 20 MHz bandwidth.
+- The WebSocket task stack is 32 KB and lives in PSRAM
+  (`CONFIG_ESP_WS_CLIENT_TASK_STACK_IN_EXT_RAM`); mic/play/tool worker
+  stacks also use PSRAM, leaving internal RAM for the TLS DMA buffers.
 
 Acoustic echo cancellation is not implemented. Speaker audio will be picked
 up by the microphones unless volume is low or the device is acoustically
