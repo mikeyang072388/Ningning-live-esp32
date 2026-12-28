@@ -1,0 +1,4 @@
+# Ningning-live-esp32: no Kconfig options yet. Endpoint, model, voice and
+# API key are supplied through live_esp32_config_t / the generated secrets
+# header (see README). Production deployments should front the Bailian API
+# with their own gateway instead of embedding a key in firmware.
