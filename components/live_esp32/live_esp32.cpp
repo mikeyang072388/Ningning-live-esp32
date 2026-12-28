@@ -89,6 +89,7 @@ struct Controller {
   int64_t session_start_us = 0;
   int64_t last_activity_us = 0;
   bool greeting_sent = false;
+  bool first_audio_logged = false;
   std::string rx_accum; // fragmented WebSocket message assembly
   live_esp32_status_t status{};
   live_transcript_t transcripts{};
@@ -299,26 +300,38 @@ void handle_event(const char *text) {
       snprintf(c.status.session_id, sizeof(c.status.session_id), "%s", id);
     xSemaphoreGive(c.mutex);
     mark_startup(LIVE_STARTUP_SESSION_STARTED);
+    ESP_LOGI(TAG, "session.created id=%s", id ? id : "(none)");
     send_session_update();
   } else if (strcmp(type, "session.updated") == 0) {
     c.session_ready = true;
     set_status("已连接，开始说话吧");
+    ESP_LOGI(TAG, "session.updated; ready to talk");
     send_greeting();
   } else if (strcmp(type, "input_audio_buffer.speech_started") == 0) {
+    ESP_LOGI(TAG, "speech_started (barge-in, responding=%d)",
+             c.responding.load() ? 1 : 0);
     barge_in();
     set_status("聆听中");
   } else if (strcmp(type, "input_audio_buffer.speech_stopped") == 0 ||
              strcmp(type, "input_audio_buffer.committed") == 0) {
+    ESP_LOGI(TAG, "%s", type);
     set_status("思考中");
   } else if (strcmp(type, "response.created") == 0) {
     c.responding = true;
+    ESP_LOGI(TAG, "response.created");
   } else if (strcmp(type, "response.audio.delta") == 0) {
     const char *delta =
         cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(root, "delta"));
     if (delta) {
       std::vector<uint8_t> bytes;
-      if (b64_decode(delta, bytes) && !bytes.empty())
+      if (b64_decode(delta, bytes) && !bytes.empty()) {
+        if (!c.first_audio_logged) {
+          c.first_audio_logged = true;
+          ESP_LOGI(TAG, "first response.audio.delta bytes=%u",
+                   static_cast<unsigned>(bytes.size()));
+        }
         queue_playback(bytes.data(), bytes.size());
+      }
     }
   } else if (strcmp(type, "response.audio_transcript.delta") == 0) {
     const char *delta =
@@ -355,6 +368,10 @@ void handle_event(const char *text) {
   } else if (strcmp(type, "response.done") == 0) {
     c.responding = false;
     handle_usage(cJSON_GetObjectItemCaseSensitive(root, "response"));
+    ESP_LOGI(TAG, "response.done (total tokens=%llu input=%llu output=%llu)",
+             (unsigned long long)c.status.usage.total_tokens,
+             (unsigned long long)c.status.usage.input_tokens,
+             (unsigned long long)c.status.usage.output_tokens);
     set_status("已连接，开始说话吧");
   } else if (strcmp(type, "error") == 0) {
     cJSON *error = cJSON_GetObjectItemCaseSensitive(root, "error");
@@ -373,6 +390,7 @@ void ws_event_handler(void *, esp_event_base_t, int32_t event_id,
   switch (event_id) {
   case WEBSOCKET_EVENT_CONNECTED:
     mark_startup(LIVE_STARTUP_DATA_CHANNEL_OPEN);
+    ESP_LOGI(TAG, "websocket connected");
     set_status("已连接，等待会话");
     break;
   case WEBSOCKET_EVENT_DATA:
@@ -389,10 +407,13 @@ void ws_event_handler(void *, esp_event_base_t, int32_t event_id,
   case WEBSOCKET_EVENT_DISCONNECTED:
   case WEBSOCKET_EVENT_CLOSED:
     c.session_ready = false;
+    ESP_LOGW(TAG, "websocket %s",
+             event_id == WEBSOCKET_EVENT_DISCONNECTED ? "disconnected" : "closed");
     if (c.running.load())
       set_status("连接断开");
     break;
   case WEBSOCKET_EVENT_ERROR:
+    ESP_LOGE(TAG, "websocket error");
     set_status("连接错误");
     break;
   default:
@@ -512,14 +533,16 @@ void stop_session() {
   c.running = false;
   c.session_ready = false;
   c.responding = false;
+  // Workers poll `running` and may be inside a WebSocket send (bounded by its
+  // 2 s timeout). Let them leave before closing and destroying `c.ws`,
+  // otherwise a send races the destroy and crashes the device.
+  for (int i = 0; i < 300 && (c.mic_task || c.play_task || c.tool_task); ++i)
+    vTaskDelay(pdMS_TO_TICKS(20));
   if (c.ws) {
     esp_websocket_client_stop(c.ws);
     esp_websocket_client_destroy(c.ws);
     c.ws = nullptr;
   }
-  // Tasks exit on their own; give them a bounded window.
-  for (int i = 0; i < 50 && (c.mic_task || c.play_task || c.tool_task); ++i)
-    vTaskDelay(pdMS_TO_TICKS(20));
   flush_playout();
   if (c.cfg && c.cfg->audio_close)
     c.cfg->audio_close(c.cfg->context);
@@ -614,6 +637,7 @@ esp_err_t live_esp32_start(void) {
   c.session_start_us = esp_timer_get_time();
   c.last_activity_us = c.session_start_us;
   c.greeting_sent = false;
+  c.first_audio_logged = false;
   c.running = true;
   mark_startup(LIVE_STARTUP_CONTROL);
   if (xTaskCreate(mic_task, "ning_mic", 8192, nullptr, 5, &c.mic_task) !=
