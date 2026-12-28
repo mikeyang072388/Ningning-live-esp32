@@ -466,6 +466,11 @@ void ws_event_handler(void *, esp_event_base_t, int32_t event_id,
   case WEBSOCKET_EVENT_DISCONNECTED:
   case WEBSOCKET_EVENT_CLOSED:
     c.session_ready = false;
+    // A drop mid-response must not leave the half-duplex gate latched shut:
+    // clear the responding flag and drop any queued audio so the microphone
+    // resumes after the reconnect.
+    c.responding = false;
+    flush_playout();
     ESP_LOGW(TAG, "websocket %s",
              event_id == WEBSOCKET_EVENT_DISCONNECTED ? "disconnected" : "closed");
     if (c.running.load())
@@ -761,9 +766,12 @@ esp_err_t live_esp32_start(void) {
   // The example enables CONFIG_ESP_WS_CLIENT_TASK_STACK_IN_EXT_RAM so this
   // stack lives in PSRAM instead of internal RAM.
   ws_cfg.task_stack = 32768;
-  // The 2.4 GHz link can stall a retransmitted segment for many seconds;
-  // a 10 s read timeout turned that into a disconnect and reconnect.
-  ws_cfg.network_timeout_ms = 20000;
+  // The 2.4 GHz link can stall a segment for 20+ seconds (seen in the field:
+  // 20.0 s of silence then an EAGAIN read timeout that killed the session).
+  // A longer read timeout rides the stall out; a 1 s reconnect delay keeps
+  // recovery fast if the connection really dies.
+  ws_cfg.network_timeout_ms = 45000;
+  ws_cfg.reconnect_timeout_ms = 1000;
   c.ws = esp_websocket_client_init(&ws_cfg);
   if (!c.ws) {
     if (c.cfg->audio_close)
