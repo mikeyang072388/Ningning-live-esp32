@@ -27,7 +27,8 @@ WebSocket 客户端——所以上游支持的板子，这里都有现成的示�
 - **中文优先**：默认中文系统提示词与音色，字幕 UI 沿用上游的中日文
   字幕渲染。
 - **板级示例齐全**：Waveshare ESP32-S3-Touch-AMOLED-1.8 V2 / 1.75、
-  M5Stack CoreS3 LITE、StackChan、ESP-Mosaico、Sonatino 无屏耳机板
+  Waveshare ESP32-S3-Touch-LCD-4B、M5Stack CoreS3 LITE、StackChan、
+  ESP-Mosaico、Sonatino 无屏耳机板
   （改写后尚未逐板验证，见下方状态说明）。
 - **工具调用**：板端函数工具回调接口保留，映射到通义 function
   calling（实验性，待实测）。

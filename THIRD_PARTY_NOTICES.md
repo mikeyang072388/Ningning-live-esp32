@@ -93,6 +93,22 @@ These downloaded components retain their upstream notices in the external build
 cache. Enabling additional features or distributing firmware requires retaining
 the applicable notices, including the FTL acknowledgement and nested licenses.
 
+## LCD-4B integration
+
+The standalone 4B example (`examples/waveshare_lcd4b`) depends on
+`waveshare/esp32_s3_touch_lcd_4b` 2.0.0 for the 480 × 480 board and on
+`lvgl/lvgl` 9.6.0~1, as pinned in
+[`examples/waveshare_lcd4b/main/idf_component.yml`](examples/waveshare_lcd4b/main/idf_component.yml).
+The component manager pulls the transitive Espressif BSP components
+(`esp_codec_dev` 1.5.11, `esp_io_expander` 1.2.1,
+`esp_io_expander_tca9554` 2.0.3, `esp_lcd_panel_io_additions` 1.0.1~1,
+`esp_lcd_st7701` 2.0.3, `esp_lcd_touch` 1.2.1, `esp_lcd_touch_gt911` 1.2.2,
+`esp_lvgl_port` 2.9.3, `espressif/esp_websocket_client` 1.9.0, and
+`cmake_utilities` 0.5.3). Each downloaded component keeps its own license in
+the component manager cache; the Waveshare BSP and Espressif components are
+Apache-2.0. The example reuses the shared caption fonts documented above,
+including the generated Droid Sans Fallback bitmap.
+
 ## Sonatino integration
 
 The screenless Sonatino example uses ESP-IDF 5.5.6, the shared protocol and
