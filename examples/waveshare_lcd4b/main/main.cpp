@@ -288,10 +288,10 @@ extern "C" void app_main() {
   // session fits the board's 2.4 GHz link.
   config.output_audio_format = "opus";
   config.decode_audio = board::audio_decode_opus;
-  // This AP/2.4 GHz environment occasionally stalls a TCP flow for 0.5-2 s;
-  // start playback with 1.5 s of decoded audio queued so those stalls do not
+  // This AP/2.4 GHz environment occasionally stalls a TCP flow for 2-3 s;
+  // start playback with 3 s of decoded audio queued so those stalls do not
   // starve the speaker.
-  config.playout_buffer_ms = 1500;
+  config.playout_buffer_ms = 3000;
   config.wake_on_speech = true;
   config.idle_timeout_s = 30;
   config.audio_open = board::audio_open;

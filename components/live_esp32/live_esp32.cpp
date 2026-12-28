@@ -517,6 +517,12 @@ void mic_task(void *) {
   std::vector<int16_t> frame16(kMicFrame16k);
   std::vector<int16_t> batch;
   batch.reserve(batch_samples);
+  // Half-duplex gating (no AEC on this board): while the assistant is
+  // responding or its audio is still queued in the speaker path, the
+  // microphone would otherwise pick up the speaker and feed the model's own
+  // voice back, making it answer itself in an endless loop. Drop mic audio
+  // during that window plus a short tail for room reverb.
+  int64_t gate_until_us = 0;
   while (c.running.load()) {
     if (c.cfg->read(c.cfg->context, frame24.data(), frame24.size()) !=
         ESP_OK) {
@@ -530,6 +536,16 @@ void mic_task(void *) {
     c.status.mic_peak = static_cast<uint32_t>(peak);
     xSemaphoreGive(c.mutex);
     if (!c.session_ready.load() || c.muted.load()) {
+      batch.clear();
+      continue;
+    }
+    const int64_t now_us = esp_timer_get_time();
+    if (c.responding.load() || c.queued_samples.load() > 0) {
+      gate_until_us = now_us + 400000;
+      batch.clear();
+      continue;
+    }
+    if (now_us < gate_until_us) {
       batch.clear();
       continue;
     }
