@@ -2,11 +2,17 @@
 #include "driver/gpio.h"
 #include "driver/uart.h"
 #include "esp_app_desc.h"
+#include "esp_http_client.h"
 #include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "ningning_secrets.h"
 #include "nvs_flash.h"
+#include <algorithm>
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <ctime>
@@ -14,6 +20,158 @@
 
 namespace {
 constexpr const char *TAG = "Lcd4bLive";
+// Local tone generator: exercises audio open/write/close without any network
+// traffic, so the speaker path can be judged independently of Wi-Fi.
+void tone_test() {
+  if (board::audio_open(nullptr) != ESP_OK) {
+    ESP_LOGE(TAG, "tone: audio open failed");
+    return;
+  }
+  constexpr int kRate = 24000;
+  constexpr double kPi = 3.14159265358979323846;
+  int16_t block[480];
+  bool ok = true;
+  for (int n = 0; n < kRate * 5 && ok; n += 480) {
+    for (int i = 0; i < 480; ++i) {
+      const double phase =
+          2.0 * kPi * 523.25 * static_cast<double>(n + i) / kRate;
+      block[i] = static_cast<int16_t>(6000.0 * sin(phase));
+    }
+    ok = board::audio_write(nullptr, block, 480) == ESP_OK;
+  }
+  board::audio_close(nullptr);
+  ESP_LOGI(TAG, "tone: %s", ok ? "done" : "write failed");
+}
+// Acoustic loopback: play the same 523.25 Hz tone from a dedicated writer
+// task (like the live play_task) while this task records the board's own
+// microphones. A continuous tone gives a steady RMS every 20 ms; gaps in the
+// speaker output show up as low-RMS blocks, without relying on the ear.
+volatile bool tone_writer_done;
+volatile int tone_write_failures;
+static void tone_writer_task(void *) {
+  constexpr int kRate = 24000;
+  constexpr double kPi = 3.14159265358979323846;
+  int16_t block[480];
+  for (int n = 0; n < kRate * 5; n += 480) {
+    for (int i = 0; i < 480; ++i) {
+      const double phase =
+          2.0 * kPi * 523.25 * static_cast<double>(n + i) / kRate;
+      block[i] = static_cast<int16_t>(6000.0 * sin(phase));
+    }
+    if (board::audio_write(nullptr, block, 480) != ESP_OK) {
+      ++tone_write_failures;
+      break;
+    }
+  }
+  tone_writer_done = true;
+  vTaskDelete(nullptr);
+}
+void tone_loop_test() {
+  if (board::audio_open(nullptr) != ESP_OK) {
+    ESP_LOGE(TAG, "tone-loop: audio open failed");
+    return;
+  }
+  tone_writer_done = false;
+  tone_write_failures = 0;
+  const int64_t begin = esp_timer_get_time();
+  if (xTaskCreate(tone_writer_task, "tone_wr", 8192, nullptr, 5, nullptr) !=
+      pdPASS) {
+    board::audio_close(nullptr);
+    ESP_LOGE(TAG, "tone-loop: no writer task");
+    return;
+  }
+  int16_t captured[480];
+  int blocks = 0, quiet = 0, read_fail = 0, tail = 0;
+  int64_t crossings = 0;
+  int32_t min_peak = INT_MAX, max_peak = 0;
+  double min_rms = 1e9, max_rms = 0;
+  int64_t samples_seen = 0;
+  for (;;) {
+    if (tone_writer_done) {
+      if (tail >= 6)
+        break;
+      ++tail;
+    }
+    if (board::audio_read(nullptr, captured, 480) != ESP_OK) {
+      ++read_fail;
+      continue;
+    }
+    int32_t peak = 0;
+    uint64_t sum_sq = 0;
+    int32_t prev = 0;
+    for (int i = 0; i < 480; ++i) {
+      const int32_t v = captured[i];
+      peak = std::max(peak, std::abs(v));
+      sum_sq += static_cast<uint64_t>(v * v);
+      if (i > 0 && ((prev < 0 && v >= 0) || (prev >= 0 && v < 0)))
+        ++crossings;
+      prev = v;
+    }
+    const double rms = std::sqrt(static_cast<double>(sum_sq) / 480.0);
+    min_peak = std::min(min_peak, peak);
+    max_peak = std::max(max_peak, peak);
+    min_rms = std::min(min_rms, rms);
+    max_rms = std::max(max_rms, rms);
+    if (rms < 300.0)
+      ++quiet;
+    ++samples_seen;
+    ESP_LOGI(TAG, "tone-loop b=%03d peak=%ld rms=%.0f", blocks, (long)peak,
+             rms);
+    ++blocks;
+  }
+  const int64_t elapsed = esp_timer_get_time() - begin;
+  board::audio_close(nullptr);
+  const double hz = samples_seen ? static_cast<double>(crossings) / 2.0 /
+                                        (static_cast<double>(samples_seen) *
+                                         480.0 / 24000.0)
+                                 : 0.0;
+  ESP_LOGI(TAG,
+           "tone-loop: blocks=%d quiet=%lu read_fail=%lu write_fail=%d "
+           "min_peak=%ld max_peak=%ld min_rms=%.0f max_rms=%.0f hz=%.0f "
+           "elapsed_ms=%lld",
+           blocks, (unsigned long)quiet, (unsigned long)read_fail,
+           tone_write_failures, (long)min_peak, (long)max_peak, min_rms,
+           max_rms, hz, (long long)(elapsed / 1000));
+}
+// Network diagnostic: stream an HTTP URL and log receive progress/stalls.
+void http_test(const char *url) {
+  esp_http_client_config_t cfg{};
+  cfg.url = url;
+  cfg.timeout_ms = 10000;
+  esp_http_client_handle_t client = esp_http_client_init(&cfg);
+  if (!client) {
+    ESP_LOGE(TAG, "http: init failed");
+    return;
+  }
+  const esp_err_t open_err = esp_http_client_open(client, 0);
+  if (open_err != ESP_OK) {
+    ESP_LOGE(TAG, "http: open failed: %s", esp_err_to_name(open_err));
+    esp_http_client_cleanup(client);
+    return;
+  }
+  esp_http_client_fetch_headers(client);
+  const int64_t start = esp_timer_get_time();
+  uint8_t buf[2048];
+  size_t total = 0, last_report = 0;
+  int last_n = 0;
+  while (esp_timer_get_time() - start < 10000000) {
+    last_n = esp_http_client_read(client, reinterpret_cast<char *>(buf),
+                                  sizeof(buf));
+    if (last_n <= 0)
+      break;
+    total += last_n;
+    if (total - last_report >= 32768) {
+      last_report = total;
+      ESP_LOGI(TAG, "http: %u bytes at %lld ms", (unsigned)total,
+               (long long)((esp_timer_get_time() - start) / 1000));
+    }
+  }
+  const int64_t ms = (esp_timer_get_time() - start) / 1000;
+  ESP_LOGI(TAG, "http: total %u bytes in %lld ms = %u B/s (last=%d)",
+           (unsigned)total, (long long)ms,
+           (unsigned)(ms ? total * 1000 / ms : 0), last_n);
+  esp_http_client_cleanup(client);
+}
 void command(const char *line) {
   esp_err_t result = ESP_OK;
   if (!strcmp(line, "live start"))
@@ -26,6 +184,12 @@ void command(const char *line) {
     live_esp32_mute(false);
   else if (!strncmp(line, "live ask ", 9))
     result = live_esp32_ask(line + 9);
+  else if (!strcmp(line, "live tone"))
+    tone_test();
+  else if (!strcmp(line, "live tone-loop"))
+    tone_loop_test();
+  else if (!strncmp(line, "live http ", 10))
+    http_test(line + 10);
   else if (!strcmp(line, "live audio-test"))
     result = live_esp32_audio_test();
   else if (!strcmp(line, "live jitter-test"))
@@ -120,6 +284,14 @@ extern "C" void app_main() {
   config.model = NINGNING_MODEL;
   config.endpoint = NINGNING_ENDPOINT;
   config.voice = NINGNING_VOICE;
+  // Ogg Opus output (~15 kbps) instead of raw PCM16 (~64 KB/s base64) so the
+  // session fits the board's 2.4 GHz link.
+  config.output_audio_format = "opus";
+  config.decode_audio = board::audio_decode_opus;
+  // This AP/2.4 GHz environment occasionally stalls a TCP flow for 0.5-2 s;
+  // start playback with 1.5 s of decoded audio queued so those stalls do not
+  // starve the speaker.
+  config.playout_buffer_ms = 1500;
   config.wake_on_speech = true;
   config.idle_timeout_s = 30;
   config.audio_open = board::audio_open;
@@ -144,7 +316,7 @@ extern "C" void app_main() {
   ESP_ERROR_CHECK(gpio_config(&button));
   ESP_LOGI(TAG, "Waveshare ESP32-S3-Touch-LCD-4B Live Voice ready; UART "
                 "live status/start/stop/audio-test/jitter-test/diagnostics");
-  char line[96];
+  char line[256];
   size_t used = 0;
   bool discard = false;
   bool button_down = false;

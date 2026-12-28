@@ -187,7 +187,9 @@ void send_session_update() {
   cJSON_AddStringToObject(session, "voice",
                           cfg->voice ? cfg->voice : kDefaultVoice);
   cJSON_AddStringToObject(session, "input_audio_format", "pcm16");
-  cJSON_AddStringToObject(session, "output_audio_format", "pcm16");
+  cJSON_AddStringToObject(
+      session, "output_audio_format",
+      cfg->output_audio_format ? cfg->output_audio_format : "pcm16");
   cJSON_AddStringToObject(
       session, "instructions",
       cfg->instructions ? cfg->instructions : kDefaultInstructions);
@@ -275,6 +277,15 @@ void queue_playback(const uint8_t *bytes, size_t len) {
   xSemaphoreGive(c.mutex);
   mark_startup(LIVE_STARTUP_FIRST_AUDIO_RX);
 }
+// PCM sink passed to a compressed-audio decoder: decoded blocks go straight
+// into the same play queue the raw PCM16 path uses. context counts samples.
+void decoded_pcm_sink(void *context, const int16_t *pcm, size_t samples) {
+  if (context)
+    *static_cast<size_t *>(context) += samples;
+  if (pcm && samples)
+    queue_playback(reinterpret_cast<const uint8_t *>(pcm),
+                   samples * sizeof(int16_t));
+}
 void drop_queued(int32_t samples) {
   auto &c = ctl();
   int32_t before = c.queued_samples.fetch_sub(samples);
@@ -353,7 +364,32 @@ void handle_event(const char *text) {
           ESP_LOGI(TAG, "first response.audio.delta bytes=%u",
                    static_cast<unsigned>(bytes.size()));
         }
-        queue_playback(bytes.data(), bytes.size());
+        const char *format = c.cfg->output_audio_format;
+        const bool compressed =
+            format && strcmp(format, "pcm16") != 0 && strcmp(format, "pcm") != 0;
+        if (compressed) {
+          if (c.cfg->decode_audio) {
+            size_t decoded_samples = 0;
+            const int64_t begin = esp_timer_get_time();
+            const esp_err_t decoded = c.cfg->decode_audio(
+                c.cfg->context, bytes.data(), bytes.size(), &decoded_pcm_sink,
+                &decoded_samples);
+            const int64_t decode_ms = (esp_timer_get_time() - begin) / 1000;
+            ESP_LOGI(TAG,
+                     "audio delta %u B -> %u samples (%lu ms audio) in %lld ms",
+                     static_cast<unsigned>(bytes.size()),
+                     static_cast<unsigned>(decoded_samples),
+                     static_cast<unsigned long>(decoded_samples / 24),
+                     static_cast<long long>(decode_ms));
+            if (decoded != ESP_OK)
+              ESP_LOGW(TAG, "audio decode failed for %s: %s", format,
+                       esp_err_to_name(decoded));
+          } else {
+            ESP_LOGW(TAG, "no decoder configured for output format %s", format);
+          }
+        } else {
+          queue_playback(bytes.data(), bytes.size());
+        }
       }
     }
   } else if (strcmp(type, "response.audio_transcript.delta") == 0) {
@@ -443,6 +479,30 @@ void ws_event_handler(void *, esp_event_base_t, int32_t event_id,
     break;
   }
 }
+// Worker tasks run 8 KB stacks. With PSRAM they live there, leaving internal
+// RAM for the TLS stack's DMA-capable buffers (hardware AES needs a contiguous
+// internal block per record, and an in-session audio decoder also uses
+// internal heap). A task created with capabilities must be deleted through
+// vTaskDeleteWithCaps().
+#if CONFIG_SPIRAM && (CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM || CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY)
+constexpr bool kWorkerStacksInPsram = true;
+#else
+constexpr bool kWorkerStacksInPsram = false;
+#endif
+BaseType_t spawn_worker(TaskFunction_t fn, const char *name, UBaseType_t prio,
+                        TaskHandle_t *handle) {
+  if (kWorkerStacksInPsram)
+    return xTaskCreatePinnedToCoreWithCaps(
+        fn, name, 8192, nullptr, prio, handle, tskNO_AFFINITY,
+        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+  return xTaskCreate(fn, name, 8192, nullptr, prio, handle);
+}
+void delete_worker_task() {
+  if (kWorkerStacksInPsram)
+    vTaskDeleteWithCaps(nullptr);
+  else
+    vTaskDelete(nullptr);
+}
 void mic_task(void *) {
   auto &c = ctl();
   // 20 ms frames are batched into one 100 ms upload message. Sending every
@@ -500,7 +560,7 @@ void mic_task(void *) {
     }
   }
   c.mic_task = nullptr;
-  vTaskDelete(nullptr);
+  delete_worker_task();
 }
 void play_task(void *) {
   auto &c = ctl();
@@ -537,7 +597,7 @@ void play_task(void *) {
       while (c.running.load() &&
              c.queued_samples.load() + static_cast<int32_t>(chunk.samples) <
                  reserve_samples &&
-             now_ms() - waited_from < 1500) {
+             now_ms() - waited_from < 3000) {
         vTaskDelay(pdMS_TO_TICKS(10));
       }
       primed = true;
@@ -556,7 +616,7 @@ void play_task(void *) {
     free(chunk.pcm);
   }
   c.play_task = nullptr;
-  vTaskDelete(nullptr);
+  delete_worker_task();
 }
 bool tool_cancelled(void *) { return !ctl().running.load(); }
 void tool_task(void *) {
@@ -591,7 +651,7 @@ void tool_task(void *) {
     ws_send_json(create);
   }
   c.tool_task = nullptr;
-  vTaskDelete(nullptr);
+  delete_worker_task();
 }
 void stop_session() {
   auto &c = ctl();
@@ -635,7 +695,10 @@ esp_err_t live_esp32_init(const live_esp32_config_t *config) {
     return ESP_ERR_INVALID_ARG;
   if (!c.mutex) {
     c.mutex = xSemaphoreCreateMutex();
-    c.play_queue = xQueueCreate(64, sizeof(PlayChunk));
+    // 128 entries of up to 8192 samples: a compressed (Opus) response can
+    // arrive much faster than real time, so ~44 s of audio must be able to
+    // wait while it plays.
+    c.play_queue = xQueueCreate(128, sizeof(PlayChunk));
     c.tool_queue = xQueueCreate(4, sizeof(ToolCall));
     if (!c.mutex || !c.play_queue || !c.tool_queue)
       return ESP_ERR_NO_MEM;
@@ -677,8 +740,14 @@ esp_err_t live_esp32_start(void) {
   ws_cfg.headers = headers.c_str();
   ws_cfg.crt_bundle_attach = esp_crt_bundle_attach;
   ws_cfg.buffer_size = 16384;
-  ws_cfg.task_stack = 8192;
-  ws_cfg.network_timeout_ms = 10000;
+  // Response events (and an optional decode_audio decoder) run on the
+  // WebSocket task: the Ogg/libopus decoder needs well over 8 KB of stack.
+  // The example enables CONFIG_ESP_WS_CLIENT_TASK_STACK_IN_EXT_RAM so this
+  // stack lives in PSRAM instead of internal RAM.
+  ws_cfg.task_stack = 32768;
+  // The 2.4 GHz link can stall a retransmitted segment for many seconds;
+  // a 10 s read timeout turned that into a disconnect and reconnect.
+  ws_cfg.network_timeout_ms = 20000;
   c.ws = esp_websocket_client_init(&ws_cfg);
   if (!c.ws) {
     if (c.cfg->audio_close)
@@ -705,12 +774,9 @@ esp_err_t live_esp32_start(void) {
   c.first_audio_logged = false;
   c.running = true;
   mark_startup(LIVE_STARTUP_CONTROL);
-  if (xTaskCreate(mic_task, "ning_mic", 8192, nullptr, 5, &c.mic_task) !=
-          pdPASS ||
-      xTaskCreate(play_task, "ning_play", 8192, nullptr, 5, &c.play_task) !=
-          pdPASS ||
-      xTaskCreate(tool_task, "ning_tool", 8192, nullptr, 4, &c.tool_task) !=
-          pdPASS) {
+  if (spawn_worker(mic_task, "ning_mic", 5, &c.mic_task) != pdPASS ||
+      spawn_worker(play_task, "ning_play", 5, &c.play_task) != pdPASS ||
+      spawn_worker(tool_task, "ning_tool", 4, &c.tool_task) != pdPASS) {
     stop_session();
     return ESP_ERR_NO_MEM;
   }

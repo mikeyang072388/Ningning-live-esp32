@@ -98,6 +98,18 @@ typedef struct {
    * capture_photo) are ignored by this transport. */
   const char *endpoint;
   const char *voice;
+  /* Output audio format requested in session.update. NULL or "pcm16" keeps
+   * raw 24 kHz mono PCM16 deltas (the default). "opus" requests Ogg Opus
+   * deltas; decode_audio is then required to turn them into PCM. */
+  const char *output_audio_format;
+  /* Optional streaming decoder for compressed output formats. Called from
+   * the WebSocket task for each response.audio.delta with the base64-decoded
+   * payload; it must pass 24 kHz mono PCM16 blocks to sink. Returns ESP_OK or
+   * an error. */
+  esp_err_t (*decode_audio)(void *context, const uint8_t *data, size_t length,
+                            void (*sink)(void *sink_context, const int16_t *pcm,
+                                         size_t samples),
+                            void *sink_context);
 } live_esp32_config_t;
 typedef enum {
   LIVE_STARTUP_CONTROL,

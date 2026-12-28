@@ -13,11 +13,33 @@ constexpr size_t CHUNK = 480;
 i2s_chan_handle_t tx = nullptr, rx = nullptr;
 esp_codec_dev_handle_t speaker = nullptr, microphone = nullptr;
 bool speaker_open = false, microphone_open = false;
-uint32_t starvations = 0;
+uint32_t sent_blocks = 0, zero_blocks = 0, queue_overflows = 0;
 portMUX_TYPE counter_lock = portMUX_INITIALIZER_UNLOCKED;
-bool IRAM_ATTR tx_empty(i2s_chan_handle_t, i2s_event_data_t *, void *) {
+// on_sent fires for every DMA buffer that finishes transmitting. The buffer
+// still holds the samples that were sent (auto_clear_after_cb clears it after
+// the callback), so a buffer that is all zeros was sent without fresh data:
+// that is an actual silent gap in the speaker output.
+bool IRAM_ATTR tx_sent(i2s_chan_handle_t, i2s_event_data_t *event, void *) {
+  const auto *samples = static_cast<const int16_t *>(event->dma_buf);
+  const size_t count = event->size / sizeof(int16_t);
+  bool any = false;
+  for (size_t i = 0; i < count; i += 8) {
+    if (samples[i] != 0) {
+      any = true;
+      break;
+    }
+  }
   portENTER_CRITICAL_ISR(&counter_lock);
-  ++starvations;
+  ++sent_blocks;
+  if (!any)
+    ++zero_blocks;
+  portEXIT_CRITICAL_ISR(&counter_lock);
+  return false;
+}
+bool IRAM_ATTR tx_queue_overflow(i2s_chan_handle_t, i2s_event_data_t *,
+                                 void *) {
+  portENTER_CRITICAL_ISR(&counter_lock);
+  ++queue_overflows;
   portEXIT_CRITICAL_ISR(&counter_lock);
   return false;
 }
@@ -54,7 +76,8 @@ void audio_init() {
   ESP_ERROR_CHECK(i2s_channel_init_std_mode(tx, &format));
   ESP_ERROR_CHECK(i2s_channel_init_std_mode(rx, &format));
   i2s_event_callbacks_t callbacks{};
-  callbacks.on_send_q_ovf = tx_empty;
+  callbacks.on_sent = tx_sent;
+  callbacks.on_send_q_ovf = tx_queue_overflow;
   ESP_ERROR_CHECK(i2s_channel_register_event_callback(tx, &callbacks, nullptr));
   audio_codec_i2s_cfg_t bus{};
   bus.port = I2S_NUM_0;
@@ -100,6 +123,21 @@ void audio_init() {
   // and closes the codecs, never allocates another I2S channel or codec.
   ESP_LOGI("Lcd4bAudio",
            "24 kHz duplex: mic GPIO15, speaker GPIO6, MCLK GPIO5, BCLK GPIO16, WS GPIO7");
+}
+
+esp_err_t audio_open_output_only(void) {
+  esp_codec_dev_sample_info_t format{};
+  format.sample_rate = RATE;
+  format.bits_per_sample = 16;
+  format.channel = 2;
+  speaker_open = esp_codec_dev_open(speaker, &format) == 0;
+  if (!speaker_open)
+    return ESP_FAIL;
+  if (esp_codec_dev_set_out_vol(speaker, 100) != 0) {
+    audio_close(nullptr);
+    return ESP_FAIL;
+  }
+  return ESP_OK;
 }
 
 esp_err_t audio_open(void *) {
@@ -168,7 +206,14 @@ esp_err_t audio_write(void *, const int16_t *pcm, size_t samples) {
 
 uint32_t audio_starvations(void *) {
   portENTER_CRITICAL(&counter_lock);
-  const uint32_t value = starvations;
+  const uint32_t value = queue_overflows;
+  portEXIT_CRITICAL(&counter_lock);
+  return value;
+}
+
+AudioDmaCounters audio_dma_counters() {
+  portENTER_CRITICAL(&counter_lock);
+  AudioDmaCounters value{sent_blocks, zero_blocks, queue_overflows};
   portEXIT_CRITICAL(&counter_lock);
   return value;
 }
