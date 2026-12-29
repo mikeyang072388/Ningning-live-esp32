@@ -15,6 +15,10 @@ esp_err_t audio_decode_opus(void *context, const uint8_t *data, size_t length,
                             void (*sink)(void *, const int16_t *, size_t),
                             void *sink_context);
 uint32_t audio_starvations(void *);
+// Speaker volume, 0..100. Applied immediately when the codec is open and
+// reused by the next audio_open; survives across replies, not across reboot.
+int audio_get_volume();
+esp_err_t audio_set_volume(int percent);
 struct AudioDmaCounters {
   uint32_t sent_blocks;
   uint32_t zero_blocks;

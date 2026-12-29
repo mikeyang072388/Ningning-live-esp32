@@ -4,6 +4,8 @@
 #include "esp_codec_dev_defaults.h"
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include <algorithm>
 
 namespace board {
@@ -13,6 +15,8 @@ constexpr size_t CHUNK = 480;
 i2s_chan_handle_t tx = nullptr, rx = nullptr;
 esp_codec_dev_handle_t speaker = nullptr, microphone = nullptr;
 bool speaker_open = false, microphone_open = false;
+int volume = 100;
+SemaphoreHandle_t volume_lock = nullptr;
 uint32_t sent_blocks = 0, zero_blocks = 0, queue_overflows = 0;
 portMUX_TYPE counter_lock = portMUX_INITIALIZER_UNLOCKED;
 // on_sent fires for every DMA buffer that finishes transmitting. The buffer
@@ -119,6 +123,8 @@ void audio_init() {
   device.dev_type = ESP_CODEC_DEV_TYPE_IN;
   microphone = esp_codec_dev_new(&device);
   ESP_ERROR_CHECK((speaker && microphone) ? ESP_OK : ESP_ERR_NO_MEM);
+  volume_lock = xSemaphoreCreateMutex();
+  ESP_ERROR_CHECK(volume_lock ? ESP_OK : ESP_ERR_NO_MEM);
   // These board resources live for the firmware lifetime. A reconnect opens
   // and closes the codecs, never allocates another I2S channel or codec.
   ESP_LOGI("Lcd4bAudio",
@@ -133,7 +139,7 @@ esp_err_t audio_open_output_only(void) {
   speaker_open = esp_codec_dev_open(speaker, &format) == 0;
   if (!speaker_open)
     return ESP_FAIL;
-  if (esp_codec_dev_set_out_vol(speaker, 100) != 0) {
+  if (esp_codec_dev_set_out_vol(speaker, volume) != 0) {
     audio_close(nullptr);
     return ESP_FAIL;
   }
@@ -153,7 +159,7 @@ esp_err_t audio_open(void *) {
     audio_close(nullptr);
     return ESP_FAIL;
   }
-  if (esp_codec_dev_set_out_vol(speaker, 100) != 0 ||
+  if (esp_codec_dev_set_out_vol(speaker, volume) != 0 ||
       esp_codec_dev_set_in_gain(microphone, 24) != 0) {
     audio_close(nullptr);
     return ESP_FAIL;
@@ -216,5 +222,27 @@ AudioDmaCounters audio_dma_counters() {
   AudioDmaCounters value{sent_blocks, zero_blocks, queue_overflows};
   portEXIT_CRITICAL(&counter_lock);
   return value;
+}
+
+int audio_get_volume() {
+  if (!volume_lock)
+    return volume;
+  xSemaphoreTake(volume_lock, portMAX_DELAY);
+  const int value = volume;
+  xSemaphoreGive(volume_lock);
+  return value;
+}
+
+esp_err_t audio_set_volume(int percent) {
+  percent = std::clamp(percent, 0, 100);
+  if (volume_lock)
+    xSemaphoreTake(volume_lock, portMAX_DELAY);
+  volume = percent;
+  esp_err_t err = ESP_OK;
+  if (speaker_open && speaker && esp_codec_dev_set_out_vol(speaker, percent) != 0)
+    err = ESP_FAIL;
+  if (volume_lock)
+    xSemaphoreGive(volume_lock);
+  return err;
 }
 } // namespace board

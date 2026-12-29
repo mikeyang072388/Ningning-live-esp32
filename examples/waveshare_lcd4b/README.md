@@ -44,6 +44,7 @@ toggles a voice session; the touchscreen Start/Stop button works too.
 | --- | --- |
 | `live start`, `live stop` | Start or stop a real Live voice session |
 | `live mute`, `live unmute` | Control microphone transmission |
+| `live volume [0..100]` | Query or set the speaker volume (also `-`/`+` on screen and the `set_volume` voice tool) |
 | `live ask <text>` | Send a typed user turn and request a reply (audio receive test) |
 | `live status` | Session, audio, packet, and Wi-Fi counters |
 | `live timing` | Startup stage timing |
@@ -59,6 +60,11 @@ toggles a voice session; the touchscreen Start/Stop button works too.
 | `live http <url>` | Stream an HTTP URL and log receive throughput/stalls |
 
 Audio transport notes:
+
+- Speaker volume is adjustable: touchscreen `-`/`+` buttons (bottom corners,
+  10% per tap, value shown top-right), the `set_volume` function tool (the
+  model calls it on "声音大一点/调到 50", schema verified against the Bailian
+  realtime endpoint), or the UART `live volume` command.
 
 - The session requests `output_audio_format: "opus"` (Ogg Opus, measured
   ~15 kbps / 1.9 KB/s) and decodes it with `espressif/esp_audio_codec`.

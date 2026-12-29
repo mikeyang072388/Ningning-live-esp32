@@ -22,6 +22,7 @@ constexpr int CONTENT_HEIGHT = 330, LINE_WIDTH = 396;
 const auto *caption_font = &live_caption_view::transcript_font<live_font_28>();
 bool control_large = false;
 lv_obj_t *welcome, *status_label, *captions, *usage, *button, *button_text;
+lv_obj_t *volume_label;
 lv_obj_t *lines[10], *dots[10], *values[live_usage_view::ROW_COUNT];
 live_caption_view::Page page;
 live_transcript_t snapshot{};
@@ -65,6 +66,11 @@ void press(lv_event_t *) {
     live_esp32_stop();
   else if (wifi_ready())
     live_esp32_start();
+}
+void volume_step(lv_event_t *event) {
+  const int delta = static_cast<int>(
+      reinterpret_cast<intptr_t>(lv_event_get_user_data(event)));
+  audio_set_volume(audio_get_volume() + delta);
 }
 void render_captions() {
   live_esp32_transcripts(&snapshot);
@@ -174,6 +180,28 @@ void view_init() {
   lv_obj_add_event_cb(button, press, LV_EVENT_CLICKED, nullptr);
   button_text = label(button, 0, 0, LV_SIZE_CONTENT, 0x8CDBAD);
   lv_obj_center(button_text);
+  // Volume controls in the bottom corners (-/+ 10%), value shown top-right.
+  auto make_step = [&](int x, const char *symbol, int delta) {
+    auto *step = lv_button_create(screen);
+    lv_obj_set_size(step, 56, 56);
+    lv_obj_set_pos(step, x, 404);
+    lv_obj_set_style_radius(step, LV_RADIUS_CIRCLE, 0);
+    lv_obj_set_style_shadow_width(step, 0, 0);
+    lv_obj_set_style_border_width(step, 1, 0);
+    lv_obj_set_style_border_color(step, lv_color_hex(0x3A4A4E), 0);
+    lv_obj_set_style_bg_color(step, lv_color_hex(0x1C282B), 0);
+    lv_obj_set_ext_click_area(step, 12);
+    lv_obj_add_event_cb(step, volume_step, LV_EVENT_CLICKED,
+                        reinterpret_cast<void *>(static_cast<intptr_t>(delta)));
+    auto *t = label(step, 0, 0, LV_SIZE_CONTENT, 0xC9D6D9);
+    lv_obj_set_style_text_font(t, &live_font_22, 0);
+    lv_label_set_text(t, symbol);
+    lv_obj_center(t);
+  };
+  make_step(16, "-", -10);
+  make_step(408, "+", 10);
+  volume_label = label(screen, 318, 8, 146, 0x82949B);
+  lv_obj_set_style_text_align(volume_label, LV_TEXT_ALIGN_RIGHT, 0);
   show(captions, false);
   show(usage, false);
   update_view();
@@ -220,6 +248,9 @@ static void update_view() {
                          : state.busy   ? 0xE5C78F
                          : wifi_ready() ? 0x8CDBAD
                                         : 0x82949B;
+  char volume_text[24];
+  snprintf(volume_text, sizeof(volume_text), "音量 %d%%", audio_get_volume());
+  text(volume_label, volume_text);
   text(button_text, state.busy ? "Stop" : "Start");
   lv_obj_center(button_text);
   lv_obj_set_style_text_color(button_text, lv_color_hex(color), 0);

@@ -1,4 +1,5 @@
 #include "Board.hpp"
+#include "cJSON.h"
 #include "driver/gpio.h"
 #include "driver/uart.h"
 #include "esp_app_desc.h"
@@ -14,6 +15,7 @@
 #include <climits>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <sys/time.h>
@@ -172,6 +174,40 @@ void http_test(const char *url) {
            (unsigned)(ms ? total * 1000 / ms : 0), last_n);
   esp_http_client_cleanup(client);
 }
+// Voice-controlled speaker volume: the model calls set_volume (volume 0..100)
+// when the user asks to change the volume. Schema verified against the
+// Bailian realtime endpoint with probe_tool.py (response.function_call_arguments.done).
+constexpr const char *kToolsJson =
+    R"json([{"type":"function","function":{"name":"set_volume","description":"设置板载扬声器的音量。用户要求把声音调大、调小或设成某个百分比时调用。","parameters":{"type":"object","properties":{"volume":{"type":"integer","minimum":0,"maximum":100,"description":"音量百分比 0 到 100"}},"required":["volume"]}}}])json";
+
+esp_err_t execute_tool(void *, const char *name, const char *arguments,
+                       char *result, size_t capacity, bool (*)(void *),
+                       void *) {
+  if (strcmp(name, "set_volume") != 0) {
+    snprintf(result, capacity, "unknown tool %s", name ? name : "");
+    return ESP_ERR_NOT_SUPPORTED;
+  }
+  cJSON *root = cJSON_Parse(arguments && arguments[0] ? arguments : "{}");
+  if (!root) {
+    snprintf(result, capacity, "invalid JSON arguments");
+    return ESP_ERR_INVALID_ARG;
+  }
+  cJSON *value = cJSON_GetObjectItemCaseSensitive(root, "volume");
+  if (!cJSON_IsNumber(value)) {
+    cJSON_Delete(root);
+    snprintf(result, capacity, "missing integer volume");
+    return ESP_ERR_INVALID_ARG;
+  }
+  const int percent = static_cast<int>(value->valuedouble);
+  cJSON_Delete(root);
+  if (board::audio_set_volume(percent) != ESP_OK) {
+    snprintf(result, capacity, "failed to set volume");
+    return ESP_FAIL;
+  }
+  snprintf(result, capacity, "volume set to %d", board::audio_get_volume());
+  return ESP_OK;
+}
+
 void command(const char *line) {
   esp_err_t result = ESP_OK;
   if (!strcmp(line, "live start"))
@@ -182,6 +218,16 @@ void command(const char *line) {
     live_esp32_mute(true);
   else if (!strcmp(line, "live unmute"))
     live_esp32_mute(false);
+  else if (!strncmp(line, "live volume", 11)) {
+    const char *arg = line + 11;
+    if (!*arg) {
+      ESP_LOGI(TAG, "volume=%d", board::audio_get_volume());
+    } else {
+      result = board::audio_set_volume(atoi(arg));
+      if (result == ESP_OK)
+        ESP_LOGI(TAG, "volume=%d", board::audio_get_volume());
+    }
+  }
   else if (!strncmp(line, "live ask ", 9))
     result = live_esp32_ask(line + 9);
   else if (!strcmp(line, "live tone"))
@@ -299,6 +345,13 @@ extern "C" void app_main() {
   config.read = board::audio_read;
   config.write = board::audio_write;
   config.output_starvations = board::audio_starvations;
+  // Let the model adjust the speaker volume on request ("声音大一点" etc.).
+  config.instructions =
+      "你是一个友好的中文语音助手。回答简短、口语化，默认三句话以内。"
+      "当用户要求把声音调大、调小或设成某个音量时，必须调用 set_volume 工具，"
+      "volume 取 0 到 100 的整数。";
+  config.tools_json = kToolsJson;
+  config.execute_tool = execute_tool;
   ESP_ERROR_CHECK(live_esp32_init(&config));
   board::view_init();
   board::wifi_init();
@@ -315,7 +368,7 @@ extern "C" void app_main() {
   button.pull_up_en = GPIO_PULLUP_ENABLE;
   ESP_ERROR_CHECK(gpio_config(&button));
   ESP_LOGI(TAG, "Waveshare ESP32-S3-Touch-LCD-4B Live Voice ready; UART "
-                "live status/start/stop/audio-test/jitter-test/diagnostics");
+                "live status/start/stop/volume/audio-test/jitter-test/diagnostics");
   char line[256];
   size_t used = 0;
   bool discard = false;
